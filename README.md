@@ -1,5 +1,9 @@
 # Stereo_Yandex_Station_Street_Alisa
 
+**Русский** | [English](README.en.md)
+
+**English summary:** Experimental DIY Bluetooth stereo pair for two Yandex Station Street speakers (Mango / ARMv7): Bluetooth A2DP input, Snapcast over the local network, separate left/right ALSA channels, and integration with an existing Alisa Voice port. Requires root/SSH and device-specific setup; not a one-click installer. [English documentation and validation limits](README.en.md).
+
 **Экспериментальная Bluetooth-стереопара из двух Яндекс Станций Стрит (Mango), совместимая с уже установленным портом Alisa Voice.**
 
 Источник передаёт обычный Bluetooth-стереосигнал на первую колонку. Наш модуль подхватывает декодированные аудиоданные, Snapcast доставляет их на обе колонки, а отдельные маршруты ALSA выводят левый и правый каналы.
