@@ -1,0 +1,8 @@
+ALSA_0.9 {
+  global: snd_pcm_readi; snd_pcm_open; snd_pcm_writei; snd_pcm_mmap_commit;
+          snd_pcm_hw_params; snd_pcm_close; snd_pcm_hw_free;
+          snd_pcm_set_params; snd_pcm_name; snd_pcm_hw_params_current;
+          snd_pcm_hw_params_sizeof; snd_pcm_hw_params_get_*; fake_*;
+  local: *;
+};
+ALSA_0.9.0rc4 { global: snd_pcm_hw_params_get_*; } ALSA_0.9;

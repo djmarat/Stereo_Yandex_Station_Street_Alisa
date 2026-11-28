@@ -1,0 +1,8 @@
+/build/
+/.venv/
+/__pycache__/
+/*.jsonl
+/*.json
+/*.csv
+/*.raw
+/*.wav

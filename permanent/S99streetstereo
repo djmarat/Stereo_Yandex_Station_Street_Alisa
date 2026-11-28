@@ -1,0 +1,8 @@
+#!/bin/sh
+# Queue startup; on shutdown wait for verified rollback without changing intent.
+CTL=/bkupgrade/data/street-stereo-v1/stereoctl
+case ${1:-start} in
+    start) if [ -x "$CTL" ]; then "$CTL" boot-start </dev/null >/dev/null 2>&1 & fi ;;
+    stop) if [ -x "$CTL" ]; then "$CTL" shutdown </dev/null >/dev/null 2>&1; exit $?; fi ;;
+esac
+exit 0
