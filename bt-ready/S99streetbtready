@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+D=/bkupgrade/data/street-bt-ready-v1
+case "${1:-start}" in
+  start)
+    cd "$D"
+    [ ! -e DISABLED ] && [ ! -L DISABLED ] || exit 0
+    sha256sum -c MANIFEST >/dev/null
+    exec "$D/bt-ready" start </dev/null >/dev/null
+    ;;
+  stop) exec "$D/bt-ready" stop </dev/null >/dev/null ;;
+  status) exec "$D/bt-ready" status ;;
+  *) exit 2 ;;
+esac

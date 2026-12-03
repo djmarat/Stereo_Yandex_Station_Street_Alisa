@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -53,9 +54,12 @@ enum {
     B_LAST_GAP_FLAGS, B_LAST_GAP_ERRNO, B_LAST_PEER_ERRNO,
     B_PENDING_COMPLETED, B_PENDING_DEADLINE, B_PENDING_POLL_ERROR,
     B_PENDING_POLL_FLAGS, B_LAST_PENDING_ERRNO, B_LAST_PENDING_FLAGS, B_SEND_INTERRUPTED,
+    B_GENERATION_TRANSITIONS, B_GENERATIONS_READY,
 };
 _Static_assert(B_TCP_WRITE_FAIL == 19 && B_STOP_DROP == 26, "v1 word positions");
-_Static_assert(B_SEND_INTERRUPTED < 64, "bridge diagnostics must fit v1 page");
+_Static_assert(B_PENDING_POLL_ERROR == 44 && B_PENDING_POLL_FLAGS == 45 &&
+               B_GENERATION_TRANSITIONS == 49 && B_GENERATIONS_READY == 50,
+               "v1 reserved-word extensions");
 enum { B_ARGS = 1, B_UNSAFE, B_BAD_CLOCK, B_BIND_FAIL, B_READY };
 
 static void stop(int signo) { (void)signo; stopping = 1; }
@@ -152,16 +156,23 @@ static uint64_t le(size_t off, unsigned bytes)
 }
 
 #define MAX_POSITION UINT64_C(0xffffffffff)
+#define MAX_GENERATION UINT64_C(0xffffff)
 
-static int shape(ssize_t bytes, int flags, uint64_t session, uint64_t generation)
+static int shape(ssize_t bytes, int flags, uint64_t session, uint64_t generation,
+                 int generations)
 {
     unsigned reason;
     if (flags & (MSG_TRUNC | MSG_CTRUNC)) reason = B_TRUNC;
     else if (bytes < HEADER || memcmp(input, "BTPC", 4) || le(4, 2) != 1 ||
              le(6, 2) != HEADER || le(12, 2) != 2 || le(14, 2) != 2) reason = B_HEADER;
     else if (le(28, 8) != session) reason = B_SESSION;
-    else if (le(36, 8) != generation) reason = B_GENERATION;
     else {
+        uint64_t candidate = le(36, 8);
+        if (candidate < generation || candidate > MAX_GENERATION ||
+            (!generations && candidate != generation)) {
+            stat_inc(diag, B_GENERATION);
+            return 0;
+        }
         uint64_t frames = le(16, 4), rate = le(8, 4);
         if (frames && frames <= MAX_FRAMES && bytes == (ssize_t)(HEADER + FRAME * frames) &&
             (rate == 44100 || rate == 48000) && le(44, 8) <= MAX_POSITION - frames) return 1;
@@ -305,7 +316,7 @@ static unsigned forward_pcm(int tcp, size_t bytes, size_t gap, uint64_t deadline
 
 struct stream {
     int fd;
-    uint64_t expected, last_stamp, started, cutoff, sent_at;
+    uint64_t generation, expected, last_stamp, started, cutoff, sent_at;
 };
 
 static void reset(struct stream *s)
@@ -322,9 +333,28 @@ static void reset(struct stream *s)
 static void handle_pcm(struct stream *s, size_t bytes, uint64_t rate, uint16_t port)
 {
     uint64_t now = monotonic_ns(), stamp = le(20, 8), first = le(44, 8);
-    if (first < s->expected || stamp < s->started || stamp < s->last_stamp || stamp > now) {
+    uint64_t candidate = le(36, 8);
+    int advance = candidate > s->generation;
+    if ((!advance && first < s->expected) || stamp < s->started ||
+        stamp < s->last_stamp || stamp > now) {
         stat_inc(diag, B_ORDER);
         return;
+    }
+    if (advance) {
+        unsigned reason = now - stamp > AGE_NS ? B_AGE_REJECT :
+                          le(8, 4) != rate ? B_RATE_REJECT : 0;
+        if (reason || stopping) {
+            stat_inc(diag, stopping ? B_STOP_DROP : reason);
+            return;
+        }
+        reset(s);
+        /* TCP cutoffs and frame positions belong to the old generation.
+           Keep the timestamp guard, but allow this packet and queued newer
+           packets to start the new stream without replaying the old one. */
+        s->cutoff = 0;
+        s->generation = candidate;
+        stat_put(diag, B_GEN, (uint32_t)candidate);
+        stat_inc(diag, B_GENERATION_TRANSITIONS);
     }
     uint64_t gap = s->fd >= 0 ? first - s->expected : 0;
     /* Preserve the high-water marks on failure; resetting TCP cannot rewind BTPC. */
@@ -382,7 +412,7 @@ int main(int argc, char **argv)
     uint64_t rate, port, session, generation;
     if (argc != 5 || number(argv[1], 48000, &rate) || (rate != 44100 && rate != 48000) ||
         number(argv[2], 65535, &port) || number(argv[3], UINT64_MAX, &session) ||
-        number(argv[4], 0xffffff, &generation)) {
+        number(argv[4], MAX_GENERATION, &generation)) {
         stat_put(diag, ST_INIT, B_ARGS);
         return 2;
     }
@@ -392,14 +422,17 @@ int main(int argc, char **argv)
         stat_put(diag, ST_INIT, B_UNSAFE);
         return 1;
     }
+    const char *enable_generations = getenv("BT_PCM_BRIDGE_GENERATIONS");
+    int generations = enable_generations && !strcmp(enable_generations, "1");
     umask(0077);
     struct receiver r = {-1, -1, -1, 0, 0};
-    struct stream s = {.fd = -1, .started = monotonic_ns()};
+    struct stream s = {.fd = -1, .generation = generation, .started = monotonic_ns()};
     int result = 1;
     if (!s.started || bind_receiver(&r)) {
         stat_put(diag, ST_INIT, s.started ? B_BIND_FAIL : B_BAD_CLOCK);
         goto done;
     }
+    if (generations) stat_put(diag, B_GENERATIONS_READY, 1);
     stat_put(diag, ST_INIT, B_READY);
     result = 0;
     while (!stopping) {
@@ -432,7 +465,7 @@ int main(int argc, char **argv)
         else {
             stat_inc(diag, B_RECEIVED);
             if (stopping) stat_inc(diag, B_STOP_DROP);
-            else if (shape(n, msg.msg_flags, session, generation))
+            else if (shape(n, msg.msg_flags, session, s.generation, generations))
                 handle_pcm(&s, (size_t)n - HEADER, rate, (uint16_t)port);
         }
         wipe();

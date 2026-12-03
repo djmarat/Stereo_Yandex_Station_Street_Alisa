@@ -75,9 +75,13 @@ class Bridge(unittest.TestCase):
         self.sender = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
         self.port = self.server.getsockname()[1]
 
-    def start(self, rate=44100, session=7, generation=3, binary=BIN, owned_dir=True, stats=False):
+    def start(self, rate=44100, session=7, generation=3, binary=BIN, owned_dir=True, stats=False,
+              generations=None):
         self.assertTrue(binary.exists(), 'bridge test executable does not exist')
         env = dict(os.environ, BT_PCM_BRIDGE_STATS='1' if stats else '0')
+        env.pop('BT_PCM_BRIDGE_GENERATIONS', None)
+        if generations is not None:
+            env['BT_PCM_BRIDGE_GENERATIONS'] = generations
         p = subprocess.Popen([binary, str(rate), str(self.port), str(session), str(generation)],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         self.addCleanup(self.finish, p, owned_dir)
@@ -132,6 +136,70 @@ class Bridge(unittest.TestCase):
         self.assertEqual(s[:15], (0x31475242, 0, 5, 44100, 1, 5, 0, 1, 1, 1, 0, 0, 0, 1, 0))
         self.assertEqual(s[15:22], (1, 1, 1, 0, 0, 1, 8))
         self.assertFalse(any(s[24:]), 'only fixed numeric fields may be written')
+
+    def test_generation_transition_restarts_active_tcp_without_old_continuity(self):
+        Path('runtime').mkdir(mode=0o700)
+        page = Path('runtime/bridge.stats')
+        page.write_bytes(bytes(256)); page.chmod(0o600)
+
+        def stats():
+            return struct.unpack('<64I', page.read_bytes())
+
+        p = self.start(generation=1, owned_dir=False, stats=True, generations='1')
+        wait_for(lambda: Path(PATH).is_socket())
+        self.put(700, A, generation=1)
+        old = self.accepted()
+        self.assertEqual(exact(old, 4), A)
+        # Queue two new-generation packets before the bridge can close the
+        # old TCP stream. Its old cutover must not poison either packet.
+        p.send_signal(signal.SIGSTOP)
+        self.assertTrue(os.WIFSTOPPED(os.waitpid(p.pid, os.WUNTRACED)[1]))
+        try:
+            self.put(0, B, generation=2)
+            self.put(1, A, generation=2)
+        finally:
+            p.send_signal(signal.SIGCONT)
+        old.settimeout(.085)  # distinguish transition reset from 120 ms idle
+        self.assert_reset(old)
+        current = self.accepted()
+        self.assertEqual(exact(current, 8), B+A)
+        self.put(2, B, generation=1)  # delayed, otherwise eligible
+        self.put(2, A, generation=2)
+        self.assertEqual(exact(current, 4), A)
+        self.put(5000, A+B, generation=4)  # skipped generation and prefix
+        current.settimeout(.085)
+        self.assert_reset(current)
+        self.assertEqual(exact(self.accepted(), 8), A+B)
+        wait_for(lambda: stats()[20] == 5)
+        s = stats()
+        self.assertEqual((s[4], s[9], s[21], s[22], s[24], s[49], s[50]),
+                         (4, 1, 24, 2, 0, 2, 1))
+
+    def test_generation_candidates_cannot_poison_current_stream(self):
+        Path('runtime').mkdir(mode=0o700)
+        page = Path('runtime/bridge.stats')
+        page.write_bytes(bytes(256)); page.chmod(0o600)
+        self.start(owned_dir=False, stats=True, generations='1')
+        wait_for(lambda: Path(PATH).is_socket())
+        self.put(100)
+        old = self.accepted()
+        self.assertEqual(exact(old, 4), A)
+        bad = (dict(generation=0), dict(generation=2), dict(generation=0x1000000),
+               dict(generation=2**64-1), dict(generation=50, version=2),
+               dict(generation=50, frames=2), dict(generation=50, rate=48000),
+               dict(generation=50, session=8), dict(generation=50, stamp=source_ns()+10**9),
+               dict(generation=50, stamp=source_ns()-10**9))
+        for overrides in bad:
+            self.put(101, B, **overrides)
+        self.put(101)
+        self.assertEqual(exact(old, 4), A)
+        s = struct.unpack('<64I', page.read_bytes())
+        self.assertEqual((s[4], s[7:12], s[13], s[22], s[49]),
+                         (3, (1, 1, 4, 1, 2), 1, 0, 0))
+        self.put(0, A+B, generation=0xffffff)
+        self.assertEqual(exact(self.accepted(), 8), A+B)
+        s = struct.unpack('<64I', page.read_bytes())
+        self.assertEqual((s[4], s[49], s[50]), (0xffffff, 1, 1))
 
     def test_malformed_and_foreign_never_reach_tcp(self):
         self.start()

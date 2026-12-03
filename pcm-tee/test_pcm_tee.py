@@ -32,9 +32,10 @@ def compile_fixture(baseline):
            *([str(FAKE)] if MAC else ['-ldl', '-Wl,--version-script=pcm_tee.map,-z,defs']),
            '-pthread', '-o', str(TEE))
 
-def environment(*, baseline=False, enabled=True, no_snapshot=False, session=FIXTURE_SESSION, stats=False):
+def environment(*, baseline=False, enabled=True, no_snapshot=False, session=FIXTURE_SESSION, stats=False,
+                suppress=None):
     env = os.environ.copy()
-    for key in ('LD_PRELOAD','DYLD_INSERT_LIBRARIES','BT_PCM_TEE_A2DP','BT_PCM_TEE_SESSION','FAKE_FORBID_SNAPSHOT','BT_PCM_TEE_STATS','BT_PCM_TEE_PLAYBACK_ROUTE'):
+    for key in ('LD_PRELOAD','DYLD_INSERT_LIBRARIES','BT_PCM_TEE_A2DP','BT_PCM_TEE_SESSION','FAKE_FORBID_SNAPSHOT','BT_PCM_TEE_STATS','BT_PCM_TEE_PLAYBACK_ROUTE','BT_PCM_TEE_SUPPRESS_LOCAL'):
         env.pop(key, None)
     if enabled:
         env['BT_PCM_TEE_A2DP'] = '1'
@@ -44,6 +45,8 @@ def environment(*, baseline=False, enabled=True, no_snapshot=False, session=FIXT
         env['FAKE_FORBID_SNAPSHOT'] = '1'
     if stats:
         env['BT_PCM_TEE_STATS'] = '1'
+    if suppress is not None:
+        env['BT_PCM_TEE_SUPPRESS_LOCAL'] = suppress
     if not baseline:
         env['DYLD_INSERT_LIBRARIES' if MAC else 'LD_PRELOAD'] = str(TEE)
     return env
@@ -108,6 +111,38 @@ def packet(baseline):
         got = drain(rx)
         assert len(got) == 1, 'expected one datagram from qualifying partial read'
         expect(got[0], 44100, 2, start, end)
+
+def suppression(baseline):
+    for opt, stats in [('1', False), ('1', True), (None, True), ('0', False), ('01', False)]:
+        with tempfile.TemporaryDirectory(dir=BUILD) as cwd, bind(cwd) as rx:
+            page = Path(cwd) / 'private/tee.stats'
+            page.write_bytes(bytes(256)); page.chmod(0o600)
+            start = NOW()
+            case = 'suppression_packet' if opt == '1' else 'suppression_passthrough'
+            p = subprocess.run([str(PROBE), case], cwd=cwd,
+                               env=environment(baseline=baseline, suppress=opt, stats=stats),
+                               capture_output=True, timeout=8)
+            got = drain(rx)
+            assert len(got) == 1
+            expect(got[0], 44100, 2, start, NOW())
+            assert p.returncode == 0, p.stderr.decode()
+            s = struct.unpack('<64I', page.read_bytes())
+            ready = int(stats and opt == '1')
+            assert s[57:] == (2 * ready, ready, 0, 0, 0, 0, 0), 'suppression stats frames/readiness'
+    with tempfile.TemporaryDirectory(dir=BUILD) as cwd, bind(cwd) as rx:
+        run(cwd, 'suppression_exclusions', baseline=baseline, suppress='1')
+        assert not drain(rx)
+        for opts in ({'enabled': False}, {'session': None}):
+            run(cwd, 'suppression_passthrough', baseline=baseline, suppress='1', no_snapshot=True, **opts)
+            assert not drain(rx)
+        start = NOW()
+        run(cwd, 'suppression_max', baseline=baseline, suppress='1')
+        got = drain(rx)
+        assert len(got) == 1
+        expect(got[0], 44100, 1024, start, NOW())
+    with tempfile.TemporaryDirectory(dir=BUILD) as cwd:
+        run(cwd, 'suppression_passthrough', baseline=baseline, suppress='1', no_snapshot=True)
+    peer_closed(baseline, suppress='1')
 
 def cases(baseline, name, expected):
     with tempfile.TemporaryDirectory(dir=BUILD) as cwd, bind(cwd) as rx:
@@ -212,12 +247,14 @@ def metadata(baseline):
             assert len(drain(rx)) == 1 and page.read_bytes() == before and target.read_bytes() == bytes(256), kind
             page.unlink()
 
-def peer_closed(baseline):
+def peer_closed(baseline, suppress=None):
     with tempfile.TemporaryDirectory(dir=BUILD) as cwd, bind(cwd) as rx:
         start = NOW()
         page = Path(cwd) / 'private/tee.stats'
         page.write_bytes(bytes(256)); page.chmod(0o600)
-        with subprocess.Popen([str(PROBE), 'peer_closed'], cwd=cwd, env=environment(baseline=baseline, stats=True),
+        case = 'suppression_peer_closed' if suppress else 'peer_closed'
+        with subprocess.Popen([str(PROBE), case], cwd=cwd,
+                              env=environment(baseline=baseline, stats=True, suppress=suppress),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
             try:
                 assert select.select([p.stdout], [], [], 8)[0]
@@ -232,6 +269,7 @@ def peer_closed(baseline):
                     assert p.returncode == 0 and not out and not drain(replacement)
                     s = struct.unpack('<64I', page.read_bytes())
                     assert s[23] > 0 and s[24:27] == (21, 1, 20)
+                    assert s[57] == (21 if suppress else 0)
             finally:
                 if p.poll() is None: p.kill()
 
@@ -260,7 +298,7 @@ if __name__ == '__main__':
     baseline = '--baseline' in sys.argv
     compile_fixture(baseline)
     if not (set(sys.argv[1:]) - {'--baseline'}):
-        names = ('packet', 'rejection', 'lifecycle', 'slow', 'max', 'disabled', 'streams', 'contention', 'peer_closed', 'session', 'failed_first', 'metadata', 'playback_routes')
+        names = ('packet', 'rejection', 'lifecycle', 'slow', 'max', 'disabled', 'streams', 'contention', 'peer_closed', 'session', 'failed_first', 'metadata', 'playback_routes', 'suppression')
     else:
         names = [arg for arg in sys.argv[1:] if arg != '--baseline']
     for name in names:
@@ -277,5 +315,6 @@ if __name__ == '__main__':
         elif name == 'failed_first': failed_first_attempt(baseline)
         elif name == 'metadata': metadata(baseline)
         elif name == 'playback_routes': playback_routes(baseline)
+        elif name == 'suppression': suppression(baseline)
         else: raise AssertionError(name)
         print(f'PASS {name}')

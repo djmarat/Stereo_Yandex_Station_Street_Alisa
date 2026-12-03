@@ -26,6 +26,7 @@ typedef struct snd_pcm_hw_params snd_pcm_hw_params_t;
 #define EXPORT __attribute__((visibility("default")))
 #define MAX_FRAMES 1024u
 #define FRAME_BYTES 4u
+_Static_assert(MAX_FRAMES <= SIZE_MAX / FRAME_BYTES, "bounded PCM byte count");
 #define HEADER_BYTES 52u
 #define POSITION_BITS 40u
 #define POSITION_MASK ((UINT64_C(1) << POSITION_BITS) - 1)
@@ -125,6 +126,7 @@ static channels_fn hw_channels;
 static format_fn hw_format;
 static size_t hw_size;
 static int tx = -1;
+static int suppress_local; /* Constructor-only; acted on only for active capture. */
 static pid_t owner_pid;
 static uint64_t session_nonce;
 static _Thread_local unsigned in_set_params;
@@ -141,8 +143,9 @@ enum {
     T_CONFIG_REASON, T_SEND_GEN, T_READ_NEG, T_READ_ZERO,
     T_PLAY_OPEN = 42, T_PLAY_WRITEI = 46, T_PLAY_COMMIT = 50,
     T_PLAY_READY = 54, T_PLAY_UNTRACKED = 55, T_PLAY_LOSS = 56,
+    T_SUPPRESSED_FRAMES = 57, T_SUPPRESS_READY = 58,
 };
-_Static_assert(T_READ_ZERO == 41 && T_PLAY_LOSS < ST_WORDS, "tee stats layout");
+_Static_assert(T_READ_ZERO == 41 && T_SUPPRESS_READY < ST_WORDS, "tee stats layout");
 enum { T_DISABLED = 1, T_BAD_SESSION, T_MISSING_ALSA, T_BAD_CONFIG, T_BAD_SOCKET, T_READY };
 enum { O_READ = 1, O_PARAMS = 2, O_CLOSE = 4, O_HW_FREE = 8, O_SET = 16, O_ALL = 31 };
 static _Atomic(pcm_stats *) diag;
@@ -548,6 +551,13 @@ long WRAP(snd_pcm_readi)(snd_pcm_t *pcm, void *buffer, unsigned long requested)
                 else if (buffer && (unsigned long)rc <= MAX_FRAMES) {
                     eligible = 1;
                     emit(buffer, e->rate, (unsigned)rc, tag, first, s);
+                    /* sendmsg has consumed the original bytes (or dropped them).
+                       Never let a transport failure reroute them to local playback.
+                       Hold the same guard through the last buffer access. */
+                    if (suppress_local) {
+                        memset(buffer, 0, (size_t)rc * FRAME_BYTES);
+                        stat_add(s, T_SUPPRESSED_FRAMES, (uint32_t)rc);
+                    }
                 }
             }
             pthread_mutex_unlock(&guard);
@@ -694,11 +704,14 @@ __attribute__((constructor)) static void initialize(void)
     else if (original_mask != O_ALL) status = T_MISSING_ALSA;
     else if (!resolve_config(read, params, close_pcm, free_pcm, set_pcm, s)) status = T_BAD_CONFIG;
     else {
+        const char *suppress = getenv("BT_PCM_TEE_SUPPRESS_LOCAL");
+        suppress_local = suppress && strcmp(suppress, "1") == 0;
         owner_pid = getpid();
         tx = setup_socket(s);
         status = tx < 0 ? T_BAD_SOCKET : T_READY;
     }
     stat_put(s, ST_INIT, status);
+    stat_put(s, T_SUPPRESS_READY, status == T_READY && suppress_local);
     if (s) {
         diag_pid = getpid();
         atomic_store_explicit(&diag, s, memory_order_release);

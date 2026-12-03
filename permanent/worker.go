@@ -474,10 +474,13 @@ func (s *service) originalVoice() bool {
 	return e == nil && !has
 }
 func (s *service) mapped(id ident, path string) bool {
-	has, e := s.hasMap(id, path)
+	has, e := s.hasMapPath(id, path, true)
 	return e == nil && has
 }
 func (s *service) hasMap(id ident, path string) (bool, error) {
+	return s.hasMapPath(id, path, false)
+}
+func (s *service) hasMapPath(id ident, path string, intact bool) (bool, error) {
 	if !s.alive(id) {
 		return false, errors.New("mediad-not-live")
 	}
@@ -487,7 +490,7 @@ func (s *service) hasMap(id ident, path string) (bool, error) {
 	}
 	for _, l := range strings.Split(string(b), "\n") {
 		f := strings.Fields(l)
-		if len(f) >= 6 && f[5] == path {
+		if len(f) >= 6 && f[5] == path && (!intact || len(f) == 6) {
 			return true, nil
 		}
 	}
@@ -608,39 +611,46 @@ func readStats(path string, magic uint32) (stats, error) {
 var errRetry = errors.New("new-attempt-required")
 
 func retryCause(label string) error { return fmt.Errorf("%s: %w", label, errRetry) }
+
+// The bridge alone authorizes transitions, using the session nonce, the
+// complete packet shape, the configured rate and a monotonic 24-bit tag.
+// These files are sampled independently: tee attempt/config/send tags may
+// lead the bridge, and its cumulative stale-tag rejects are not faults.
+func bridgeSessionOK(b stats) bool {
+	return b[50] == 1 && b[4] >= 1 && b[4] <= 0xffffff && b[8] == 0
+}
+
 func generation(t, b stats) error {
 	if t[36] != 0 {
 		return errors.New("capture-disabled")
 	}
-	if b[4] != 1 || b[8] != 0 {
+	if !bridgeSessionOK(b) {
 		return errors.New("generation-or-session")
 	}
-	if t[12] > 1 || t[34] > 1 || t[39] > 1 {
-		return retryCause("new-generation")
-	}
-	if b[9] != 0 {
-		return errors.New("generation-or-session")
-	}
-	if t[12] == 1 && t[13] != 0 && t[13] != 48000 {
+	// The tee publishes config generation before rate. A zero rate still
+	// being published is not a mismatch; the bridge validates every packet.
+	if t[12] != 0 && t[13] != 0 && t[13] != 48000 {
 		return errors.New("bad-capture-rate")
 	}
 	return nil
 }
+
+func bridgeStatsInitialized(b stats) bool {
+	return b[2] == 5 && b[3] == 48000 && b[50] == 1
+}
+
 func (s *service) bridgeReady() bool {
 	b, e := readStats(p(s.tee, "bridge.stats"), 0x31475242)
-	return e == nil && b[2] == 5 && b[3] == 48000 && b[4] == 1
+	return e == nil && bridgeStatsInitialized(b) && bridgeSessionOK(b)
 }
 func (s *service) teeHealth() error {
 	t, e := readStats(p(s.tee, "tee.stats"), 0x31544554)
-	if e != nil {
-		return e
+	if e != nil || t[2] != 6 || t[54] == 0 || t[58] != 1 {
+		return errors.New("source-tee-stats")
 	}
 	b, e := readStats(p(s.tee, "bridge.stats"), 0x31475242)
-	if e != nil {
-		return e
-	}
-	if t[2] != 6 || t[54] == 0 || b[2] != 5 || b[3] != 48000 {
-		return errors.New("stats-not-ready")
+	if e != nil || !bridgeStatsInitialized(b) {
+		return errors.New("source-bridge-stats")
 	}
 	return generation(t, b)
 }
@@ -651,8 +661,8 @@ const overrides = `pcm.!bluetooth-capture {
  ttable.0.0 0.501187
  ttable.1.1 0.501187
 }
-pcm.!bluetooth { type route slave.pcm "speakers" slave.channels 2 ttable.0.0 0 ttable.1.1 0 }
-pcm.!default { type route slave.pcm "speakers" slave.channels 2 ttable.0.0 0 ttable.1.1 0 }
+pcm.!bluetooth { type route slave.pcm "speakers" slave.channels 2 ttable.0.0 1 ttable.1.1 1 }
+pcm.!default { type route slave.pcm "speakers" slave.channels 2 ttable.0.0 1 ttable.1.1 1 }
 `
 
 func overlayLaunch(original []byte, env []string) ([]byte, error) {
@@ -730,7 +740,7 @@ func (s *service) generate(session string, m map[string]string) error {
 	if e != nil || sum(original) != m["launch.json"] {
 		return errors.New("original-launch-changed")
 	}
-	b, e := overlayLaunch(original, []string{"LD_PRELOAD=" + p(s.d, "fixed-tee.so"), "ALSA_CONFIG_PATH=" + conf, "BT_PCM_TEE_A2DP=1", "BT_PCM_TEE_STATS=1", "BT_PCM_TEE_PLAYBACK_ROUTE=1", "BT_PCM_TEE_SESSION=" + session})
+	b, e := overlayLaunch(original, []string{"LD_PRELOAD=" + p(s.d, "fixed-tee.so"), "ALSA_CONFIG_PATH=" + conf, "BT_PCM_TEE_A2DP=1", "BT_PCM_TEE_SUPPRESS_LOCAL=1", "BT_PCM_TEE_STATS=1", "BT_PCM_TEE_PLAYBACK_ROUTE=1", "BT_PCM_TEE_SESSION=" + session})
 	if e != nil {
 		return e
 	}
@@ -760,11 +770,14 @@ func (s *service) generate(session string, m map[string]string) error {
 }
 
 type running struct {
-	s                             *service
-	session                       string
-	server, bridge, client, media ident
-	pulse                         int
-	linkLoss                      int
+	s                               *service
+	session                         string
+	server, bridge, client, media   ident
+	pulse                           int
+	linkLoss                        int
+	clientAttempts                  []time.Time
+	reconnectDeadline, execDeadline time.Time
+	manifestHash                    string
 }
 
 func (r *running) spawn(name, path string, env []string, args ...string) (ident, error) {
@@ -808,15 +821,38 @@ func (s *service) controller() error {
 		return e
 	}
 	_ = atomic(p(s.r, "stage"), []byte("monitor"), false)
+	nextHealth := time.Now().Add(5 * time.Second)
 	for {
-		time.Sleep(5 * time.Second)
-		if s.intent() != "ENABLED" {
+		time.Sleep(time.Second)
+		if s.intent() != "ENABLED" || s.shuttingDown() {
 			return nil
 		}
+		now := time.Now()
+		previous := r.client
+		if e := r.monitorClient(now, func() error { return r.clientRecoveryGate(guard) }, func() (ident, error) {
+			if !s.ownsWatchdog(guard) {
+				return ident{}, errors.New("client-identity")
+			}
+			return r.spawnClient()
+		}); e != nil {
+			return r.recordHealth(e)
+		}
+		if previous != r.client {
+			// The launch gate just ran the full health prerequisites. Publish
+			// a pulse before waiting for the replacement client to connect.
+			if e := r.pulseIt(); e != nil {
+				return e
+			}
+			nextHealth = time.Now().Add(5 * time.Second)
+			continue
+		}
+		if now.Before(nextHealth) {
+			continue
+		}
+		nextHealth = now.Add(5 * time.Second)
 		if e := r.health(guard); e != nil {
-			label := strings.SplitN(e.Error(), ":", 2)[0]
-			_ = atomic(p(s.r, "stage"), []byte(label), false)
-			if !s.holdCaptureFault(label) {
+			e = r.recordHealth(e)
+			if !s.holdCaptureFault(healthLabel(e)) {
 				return e
 			}
 		}
@@ -836,8 +872,12 @@ func (r *running) Do(step string) error {
 	var e error
 	switch step {
 	case "voice":
+		r.manifestHash = digest(p(s.d, "MANIFEST"))
 		if e = s.verifyPkg(); e != nil {
 			return e
+		}
+		if r.manifestHash == "" || r.manifestHash != digest(p(s.d, "MANIFEST")) {
+			return errors.New("package-manifest-changed")
 		}
 		if text("/system/vendor/quasar/version_full") != "0.376.1.20.4861173338.20261116.100" {
 			return errors.New("firmware-version")
@@ -888,7 +928,7 @@ func (r *running) Do(step string) error {
 		r.server, e = r.spawn("server", p(s.d, "stereoctl"), nil, "_server")
 		return e
 	case "bridge":
-		r.bridge, e = r.spawn("bridge", p(s.d, "pcm-bridge"), []string{"BT_PCM_BRIDGE_STATS=1"}, "48000", "4953", r.session, "1")
+		r.bridge, e = r.spawn("bridge", p(s.d, "pcm-bridge"), []string{"BT_PCM_BRIDGE_STATS=1", "BT_PCM_BRIDGE_GENERATIONS=1"}, "48000", "4953", r.session, "1")
 		r.session = ""
 		return e
 	case "peer":
@@ -956,17 +996,13 @@ func (r *running) Do(step string) error {
 				return false, errors.New("bridge-down")
 			}
 			if e := s.teeHealth(); e != nil {
-				return false, e
+				return false, r.recordHealth(e)
 			}
 			r.media = id
 			return true, nil
 		})
 	case "client":
-		side, host := "left", "old"
-		if s.role == "right" {
-			side, host = "right", "new"
-		}
-		r.client, e = r.spawn("client", p(s.d, "run-client"), []string{"ALSA_CONFIG_PATH=" + p(s.stage, "route-alsa.conf")}, "--", fmt.Sprintf("tcp://%s:%d", sourceIP, streamPort), "--hostID", "street-stereo-"+host, "--player=alsa", "--soundcard=street_"+side, "--sampleformat=48000:16:*", "--mixer=none")
+		r.client, e = r.spawnClient()
 		return e
 	case "ready":
 		span := 25 * time.Second
@@ -986,7 +1022,7 @@ func (r *running) Do(step string) error {
 			return e
 		}
 		if e = r.health(s.loadID("watchdog")); e != nil {
-			return e
+			return r.recordHealth(e)
 		}
 		if e = r.pulseIt(); e != nil {
 			return e
@@ -998,20 +1034,280 @@ func (r *running) Do(step string) error {
 	}
 	return errors.New("unknown-stage")
 }
-func (r *running) health(guard ident) error {
+
+func (r *running) spawnClient() (ident, error) {
 	s := r.s
-	if !s.alive(guard) || !s.network() || !s.memSafe() || !s.ramSafe() || !s.validClient(r.client) {
+	side, host := "left", "old"
+	if s.role == "right" {
+		side, host = "right", "new"
+	}
+	return r.spawn("client", p(s.d, "run-client"), []string{"ALSA_CONFIG_PATH=" + p(s.stage, "route-alsa.conf")}, "--", fmt.Sprintf("tcp://%s:%d", sourceIP, streamPort), "--hostID", "street-stereo-"+host, "--player=alsa", "--soundcard=street_"+side, "--sampleformat=48000:16:*", "--mixer=none")
+}
+
+var errRecoveryExhausted = errors.New("client-recovery-exhausted")
+
+func (r *running) monitorClient(now time.Time, verify func() error, launch func() (ident, error)) error {
+	s := r.s
+	if s.intent() != "ENABLED" || s.shuttingDown() {
+		return nil
+	}
+	if s.loadID("client") != r.client {
+		return errors.New("client-identity")
+	}
+	if s.validClient(r.client) {
+		if !r.reconnectDeadline.IsZero() {
+			if s.clientLink(r.client) {
+				r.reconnectDeadline, r.execDeadline = time.Time{}, time.Time{}
+				r.linkLoss = 0
+				return atomic(p(s.r, "stage"), []byte("monitor"), false)
+			}
+			if !now.Before(r.reconnectDeadline) {
+				return fmt.Errorf("client-reconnect-timeout: %w", errRecoveryExhausted)
+			}
+		}
+		return nil
+	}
+	if now.Before(r.execDeadline) && s.validExe(r.client, p(s.d, "run-client")) {
+		return nil
+	}
+	gone, e := s.processGone(r.client)
+	if e != nil || !gone {
+		return errors.New("client-identity")
+	}
+	if e = r.recordHealth(errors.New("client-absent")); healthLabel(e) != "client-absent" {
+		return e
+	}
+	for len(r.clientAttempts) > 0 && now.Sub(r.clientAttempts[0]) >= 5*time.Minute {
+		r.clientAttempts = r.clientAttempts[1:]
+	}
+	if len(r.clientAttempts) >= 3 {
+		return errRecoveryExhausted
+	}
+	if e = verify(); e != nil {
+		return e
+	}
+	// Serialize the last intent check with STOP/DISABLED and the actual fork;
+	// never keep the intent lock across expensive probes or socket readiness.
+	lock, e := s.lock("intent", true)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	if s.intent() != "ENABLED" || s.shuttingDown() {
+		return nil
+	}
+	gone, e = s.processGone(r.client)
+	if e != nil || !gone || s.loadID("client") != r.client {
+		return errors.New("client-identity")
+	}
+	r.clientAttempts = append(r.clientAttempts, now)
+	id, e := launch()
+	if e != nil {
+		return errors.New("client-spawn")
+	}
+	if id.PID <= 1 || id.Tick == 0 || s.loadID("client") != id {
+		return errors.New("client-identity")
+	}
+	r.client = id
+	started := time.Now()
+	r.execDeadline, r.reconnectDeadline = started.Add(2*time.Second), started.Add(8*time.Second)
+	return atomic(p(s.r, "stage"), []byte("client-reconnecting"), false)
+}
+
+func (s *service) ownsWatchdog(guard ident) bool {
+	return guard.PID == os.Getppid() && s.loadID("watchdog") == guard && s.validExe(guard, p(s.d, "stereoctl")) && s.loadID("controller") == s.pid(os.Getpid())
+}
+
+func (r *running) recoveryIntegrity() bool {
+	s := r.s
+	if r.manifestHash == "" || r.manifestHash != digest(p(s.d, "MANIFEST")) || s.verifyPkg() != nil || !s.stagedClientIntact() {
+		return false
+	}
+	if s.role == "right" {
+		return !s.hasTxn()
+	}
+	if text(p(s.r, "txn")) != s.boot || !s.owns(s.tee) || s.verifyBackup(false) != nil {
+		return false
+	}
+	for _, n := range []string{"launch.json", "MANIFEST"} {
+		target := p(s.b, n)
+		count, e := s.mountCount(target, false)
+		if e != nil || count != 1 || !same(target, p(s.r, n)) {
+			return false
+		}
+	}
+	_, e := s.voiceBaseline()
+	return e == nil
+}
+
+func (s *service) stagedClientIntact() bool {
+	st, e := os.Lstat(s.stage)
+	if e != nil || !st.IsDir() || st.Mode().Perm() != 0711 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() || !s.owns(s.stage) {
+		return false
+	}
+	if count, e := s.mountCount(s.stage, true); e != nil || count != 0 {
+		return false
+	}
+	for _, name := range []string{"snapclient", "lib", "route-alsa.conf"} {
+		if target, e := os.Readlink(p(s.stage, name)); e != nil || target != p(s.d, name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *running) clientRecoveryGate(guard ident) error {
+	s := r.s
+	if !s.ownsWatchdog(guard) || !s.validExe(s.loadID("rescue"), p(s.d, "stereoctl")) || !s.network() || !s.memSafe() || !s.ramSafe() {
 		return errors.New("health")
 	}
-	links := s.clientLink(r.client)
+	if !r.recoveryIntegrity() {
+		return errors.New("client-integrity")
+	}
 	if s.role == "old" {
 		if e := s.verifyACL(); e != nil {
 			return e
 		}
-		if !s.validExe(r.server, p(s.d, "snapserver")) || !s.validExe(r.bridge, p(s.d, "pcm-bridge")) || !s.validExe(r.media, s.mediaPath) || !s.mapped(r.media, p(s.d, "fixed-tee.so")) {
-			return errors.New("source-health")
+		if e := r.sourceHealth(); e != nil {
+			// Only an independently confirmed source disappearance may escalate
+			// a concurrent client loss to a full retry. No other client recovery
+			// prerequisite failure should restart the entire service.
+			if sourceDisappearance(healthLabel(e)) {
+				return e
+			}
+			return errors.New(healthLabel(e))
 		}
-		if e := s.teeHealth(); e != nil {
+		if !s.tcp(r.server, endpoint(sourceIP), "", "0A") {
+			return errors.New("source-server-listener")
+		}
+	}
+	if !s.voiceReady() {
+		return errors.New("voice-not-ready")
+	}
+	return nil
+}
+
+// These are the only source faults eligible for a full retry. They are
+// also the only labels that consume the source-specific watchdog budget.
+func sourceDisappearance(label string) bool {
+	switch label {
+	case "source-server-absent", "source-bridge-absent", "source-media-absent":
+		return true
+	default:
+		return false
+	}
+}
+
+func healthLabel(e error) string { return failureLabel(strings.SplitN(e.Error(), ":", 2)[0]) }
+func failureLabel(label string) string {
+	switch label {
+	case "source-server-absent", "source-bridge-absent", "source-media-absent",
+		"source-server-identity", "source-bridge-identity", "source-media-identity", "source-tee-map", "source-integrity", "source-server-listener", "source-tee-stats", "source-bridge-stats",
+		"source-health", "stats-size", "stats-magic", "stats-not-ready", "generation-or-session",
+		"bad-capture-rate", "capture-disabled", "voice-not-ready", "link-loss", "acl-health", "acl-journal",
+		"client-absent", "client-identity", "client-integrity", "client-spawn", "client-recovery-exhausted", "client-reconnect-timeout", "health":
+		return label
+	default:
+		return "none"
+	}
+}
+
+func (r *running) recordHealth(e error) error {
+	label := healthLabel(e)
+	if label == "none" {
+		label = "health"
+	}
+	// Fixed-size allowlisted metadata; untouched by transport and Voice cleanup.
+	if atomic(p(r.s.r, "failure"), []byte(label+"\n"), false) != nil || atomic(p(r.s.r, "stage"), []byte(label+"\n"), false) != nil {
+		return errors.New("failure-record-write")
+	}
+	return e
+}
+
+// A missing /proc entry or matching zombie is evidence of disappearance;
+// bad reads and reused PIDs are not permission to start a second worker.
+func (s *service) processGone(id ident) (bool, error) {
+	if id.PID <= 1 || id.Tick == 0 || id.Boot != s.boot {
+		return false, errors.New("process-identity")
+	}
+	g, e := s.groupInfo(id.PID)
+	if os.IsNotExist(e) {
+		if _, e = os.Lstat(p(s.proc, strconv.Itoa(id.PID))); os.IsNotExist(e) && text(p(s.proc, "sys/kernel/random/boot_id")) == s.boot {
+			return true, nil
+		}
+		// The directory may have still existed during an exiting process's stat read.
+		g, e = s.groupInfo(id.PID)
+	}
+	if e != nil || g.id != id {
+		return false, errors.New("process-identity")
+	}
+	return g.dead, nil
+}
+
+func (r *running) sourceHealth() error {
+	s := r.s
+	var absent error
+	for _, item := range []struct {
+		name, exe string
+		id        ident
+	}{
+		{"server", p(s.d, "snapserver"), r.server},
+		{"bridge", p(s.d, "pcm-bridge"), r.bridge},
+		{"media", s.mediaPath, r.media},
+	} {
+		valid := s.validExe(item.id, item.exe)
+		if valid && item.name == "media" {
+			if !s.mapped(item.id, p(s.d, "fixed-tee.so")) {
+				if gone, e := s.processGone(item.id); e == nil && gone {
+					valid = false
+				} else {
+					return errors.New("source-tee-map")
+				}
+			}
+		}
+		if valid {
+			continue
+		}
+		gone, e := s.processGone(item.id)
+		if e != nil || !gone {
+			return errors.New("source-" + item.name + "-identity")
+		}
+		if absent == nil {
+			absent = retryCause("source-" + item.name + "-absent")
+		}
+	}
+	if absent != nil {
+		return absent
+	}
+	return s.teeHealth()
+}
+
+func (r *running) checkedSourceHealth() error {
+	e := r.sourceHealth()
+	if e != nil && sourceDisappearance(healthLabel(e)) && !r.recoveryIntegrity() {
+		return errors.New("source-integrity")
+	}
+	return e
+}
+
+func (r *running) health(guard ident) error {
+	s := r.s
+	if !s.alive(guard) || !s.network() || !s.memSafe() || !s.ramSafe() {
+		return errors.New("health")
+	}
+	pending := !r.reconnectDeadline.IsZero()
+	if !pending && !s.validClient(r.client) {
+		if gone, e := s.processGone(r.client); e == nil && gone {
+			return nil
+		} // fast monitor owns this transition
+		return errors.New("client-identity")
+	}
+	links := pending || s.clientLink(r.client)
+	if s.role == "old" {
+		if e := s.verifyACL(); e != nil {
+			return e
+		}
+		if e := r.checkedSourceHealth(); e != nil {
 			return e
 		}
 		links = links && s.peer(r.server)
@@ -1025,6 +1321,13 @@ func (r *running) health(guard ident) error {
 		}
 	}
 	if !s.voiceReady() {
+		// Voice probes can take several seconds. A tracked source may have
+		// disappeared after the first check while the probe was in flight.
+		if s.role == "old" {
+			if e := r.checkedSourceHealth(); e != nil {
+				return e
+			}
+		}
 		return errors.New("voice-not-ready")
 	}
 	return nil

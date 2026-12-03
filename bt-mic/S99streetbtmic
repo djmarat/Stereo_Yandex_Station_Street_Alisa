@@ -1,0 +1,19 @@
+#!/bin/sh
+# Independent init hook; install on the OLD Street only.
+set -eu
+D=/bkupgrade/data/street-bt-mic-v1
+case "${1:-start}" in
+  start)
+    cd "$D"
+    [ ! -e DISABLED ] && [ ! -L DISABLED ] || exit 0
+    sha256sum -c MANIFEST >/dev/null
+    exec "$D/bt-mic" start </dev/null >/dev/null
+    ;;
+  stop)
+    exec "$D/bt-mic" stop </dev/null >/dev/null
+    ;;
+  status)
+    exec "$D/bt-mic" status
+    ;;
+  *) exit 2 ;;
+esac

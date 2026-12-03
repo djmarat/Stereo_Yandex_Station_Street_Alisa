@@ -27,6 +27,24 @@ static void read_frames(snd_pcm_t *p, long result, unsigned long requested, void
     assert(errno == (result < 0 ? EPIPE : EDOM));
     assert(rc == result && fake_reads == n + 1);
 }
+static void check_read_bytes(snd_pcm_t *p, long result, unsigned long requested,
+                             unsigned written, int silent)
+{
+    /* Unaligned destination with canaries before and after the returned frames. */
+    unsigned char buf[4096 + 2];
+    memset(buf, 0x5a, sizeof buf);
+    read_frames(p, result, requested, buf + 1);
+    assert(buf[0] == 0x5a);
+    for (unsigned i = 0; i < written; ++i)
+        assert(buf[i + 1] == (silent ? 0 : (unsigned char)(0x81 + i * 17)) &&
+               "caller must receive the expected original bytes or digital silence");
+    for (unsigned i = written + 1; i < sizeof buf; ++i) assert(buf[i] == 0x5a);
+}
+static void suppression_packet(int silent)
+{
+    apply(&a);
+    check_read_bytes(&a, 2, 9, 8, silent);
+}
 static void close_pcm(int rc)
 {
     a.close_rc = rc;
@@ -59,6 +77,39 @@ static void lifecycle(void)
     read_frames(&a, 2, 2, generated);
 }
 #define POISON ((void *)(uintptr_t)1)
+static void check_read_under_guard(void) { check_read_bytes(&a, 1, 1, 4, 0); }
+static void suppression_exclusions(void)
+{
+    check_read_bytes(&a, 2, 9, 8, 0); /* no verified generation yet */
+    snd_pcm_t other = a;
+    other.name = "sco";
+    apply(&other);
+    check_read_bytes(&other, 2, 9, 8, 0);
+    other.name = "mic";
+    apply(&other);
+    check_read_bytes(&other, 2, 9, 8, 0);
+    a.next.channels = 1;
+    apply(&a);
+    check_read_bytes(&a, 2, 9, 8, 0);
+    a.next.channels = 2;
+    apply(&a);
+    check_read_bytes(&a, -EPIPE, 9, 0, 0);
+    check_read_bytes(&a, 0, 9, 0, 0);
+    check_read_bytes(&a, 10, 9, 0, 0);
+    check_read_bytes(&a, 1025, 1025, 0, 0);
+    check_read_bytes(&a, LONG_MAX, ULONG_MAX, 0, 0);
+    read_frames(&a, 1, 1, NULL);
+    /* A read that crosses retirement/re-enrollment cannot mutate the buffer. */
+    fake_during_read = close_during_read;
+    check_read_bytes(&a, 1, 1, 4, 0);
+    fake_during_read = NULL;
+    /* No wait and no write when another config holds the verification guard. */
+    snd_pcm_t b = a;
+    fake_during_snapshot = check_read_under_guard;
+    apply(&b);
+    fake_during_snapshot = NULL;
+    assert(counter(0) == 0 && counter(1) == 0);
+}
 static void rejection(void)
 {
     read_frames(&a, 1, 1, POISON); /* never configured */
@@ -176,13 +227,13 @@ static void contention(void)
     read_frames(&a, 2, 2, generated);
     assert(counter(0) == 2 && counter(1) == 0 && counter(2) == 0);
 }
-static void peer_closed(void)
+static void peer_closed(int silent)
 {
     apply(&a);
-    read_frames(&a, 1, 1, generated);
+    check_read_bytes(&a, 1, 1, 4, silent);
     puts("PAUSE");
     assert(fflush(stdout) == 0 && getchar() == 'x');
-    for (unsigned i = 0; i < 20; ++i) read_frames(&a, 1, 1, generated);
+    for (unsigned i = 0; i < 20; ++i) check_read_bytes(&a, 1, 1, 4, silent);
     assert(counter(0) == 1 && counter(1) == 20);
 }
 static void slow(void)
@@ -224,6 +275,14 @@ int main(int argc, char **argv)
 {
     assert(argc == 2);
     if (!strcmp(argv[1], "playback_routes")) playback_routes();
+    else if (!strcmp(argv[1], "suppression_packet")) suppression_packet(1);
+    else if (!strcmp(argv[1], "suppression_passthrough")) suppression_packet(0);
+    else if (!strcmp(argv[1], "suppression_exclusions")) suppression_exclusions();
+    else if (!strcmp(argv[1], "suppression_peer_closed")) peer_closed(1);
+    else if (!strcmp(argv[1], "suppression_max")) {
+        apply(&a);
+        check_read_bytes(&a, 1024, ULONG_MAX, 4096, 1);
+    }
     else if (!strcmp(argv[1], "lifecycle")) lifecycle();
     else if (!strcmp(argv[1], "rejection")) rejection();
     else if (!strcmp(argv[1], "slow")) slow();
@@ -233,7 +292,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "nested_free")) nested_free(44100);
     else if (!strcmp(argv[1], "nested_free_48")) nested_free(48000);
     else if (!strcmp(argv[1], "contention")) contention();
-    else if (!strcmp(argv[1], "peer_closed")) peer_closed();
+    else if (!strcmp(argv[1], "peer_closed")) peer_closed(0);
     else if (!strcmp(argv[1], "max")) {
         apply(&a);
         read_frames(&a, 1024, 1024, generated);

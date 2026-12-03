@@ -131,28 +131,20 @@ func TestIdentityPinsBootPidAndTick(t *testing.T) {
 		t.Fatal("adopted zombie")
 	}
 }
-func TestGenerationCannotBeAdopted(t *testing.T) {
+func TestGenerationAdvanceAndStaleRejectsDoNotRestartSource(t *testing.T) {
 	var a, b stats
-	b[4] = 1
-	if e := generation(a, b); e != nil {
-		t.Fatal(e)
+	b[4], b[50] = 1, 1
+	if err := generation(a, b); err != nil {
+		t.Fatalf("idle generation 1: %v", err)
 	}
-	a[12], a[13], a[34], a[39] = 1, 48000, 1, 1
-	if e := generation(a, b); e != nil {
-		t.Fatal(e)
+	a[12], a[13], a[34], a[39] = 2, 48000, 3, 2
+	b[4], b[9], b[44] = 2, 7, 1
+	if err := generation(a, b); err != nil {
+		t.Fatalf("same-session reconnect faulted: %v", err)
 	}
-	a[34] = 2
-	if generation(a, b) == nil {
-		t.Fatal("accepted generation 2 attempt")
-	}
-	a[34] = 1
-	b[9] = 1
-	if generation(a, b) == nil {
-		t.Fatal("ignored exact generation rejection")
-	}
-	b[9], b[8] = 0, 1
-	if generation(a, b) == nil {
-		t.Fatal("ignored wrong session")
+	a[13] = 44100
+	if err := generation(a, b); err == nil || err.Error() != "bad-capture-rate" {
+		t.Fatalf("ignored bad rate on later capture configuration: %v", err)
 	}
 }
 func TestFaultLatchPreservesExplicitDisable(t *testing.T) {
@@ -178,7 +170,7 @@ func TestSocketProbeRequiresExactProcessAndPeer(t *testing.T) {
 		t.Fatal("accepted another IP or unowned fd")
 	}
 }
-func TestLaunchOnlyTouchesMediadAndSilentAliases(t *testing.T) {
+func TestLaunchOnlyTouchesMediadAndPreservesNativePlayback(t *testing.T) {
 	in := `{"nodes":[{"tasks":[{"name":"maind","arg":["--platformd"],"envs":["LD_PRELOAD=VOICE"]},{"name":"mediad","arg":["--mediad"],"envs":["ONE=1"]}]}]}`
 	b, e := overlayLaunch([]byte(in), []string{"LD_PRELOAD=TEE", "BT_PCM_TEE_SESSION=9223372036854775808"})
 	if e != nil {
@@ -193,8 +185,8 @@ func TestLaunchOnlyTouchesMediadAndSilentAliases(t *testing.T) {
 	if _, e = overlayLaunch([]byte(strings.Replace(in, "ONE=1", "ALSA_CONFIG_PATH=stock", 1)), nil); e == nil {
 		t.Fatal("overwrote pre-existing mediad override")
 	}
-	if strings.Count(overrides, `type route slave.pcm "speakers" slave.channels 2 ttable.0.0 0 ttable.1.1 0`) != 2 || strings.Contains(overrides, "type null") {
-		t.Fatal("not clock-paced silent output")
+	if strings.Count(overrides, `type route slave.pcm "speakers" slave.channels 2 ttable.0.0 1 ttable.1.1 1`) != 2 || strings.Contains(overrides, "type null") {
+		t.Fatal("native Alice playback must pass through; suppress only captured A2DP buffers")
 	}
 }
 func TestStopRollsBackPartialBindAndOriginalVoice(t *testing.T) { exerciseRestore(t, false, false) }
@@ -204,7 +196,9 @@ func TestFailedStackStopRestartsVerifiedStockBeforeUnbind(t *testing.T) {
 func TestFailedStockLaunchRetainsJournalAndBind(t *testing.T) { exerciseRestore(t, true, true) }
 func exerciseRestore(t *testing.T, failStop, failQ bool) {
 	s := fixture(t)
-	s.mediaPath = p(s.d, "maind")
+	v, _ := voiceFixture(t)
+	s.b, s.proc, s.mediaPath, s.launcherPath, s.voiceFixture = v.base, v.proc, v.platform, v.launcher, &v
+	dir(t, p(s.proc, "self"))
 	put(t, s.mediaPath, "media", 0700)
 	media := p(s.proc, "42")
 	dir(t, media)
@@ -214,17 +208,20 @@ func exerciseRestore(t *testing.T, failStop, failQ bool) {
 	put(t, p(media, "cmdline"), s.mediaPath+"\x00--mediad\x00", 0600)
 	put(t, p(media, "stat"), "42 (maind) S "+strings.Repeat("0 ", 18)+"900 0", 0600)
 	put(t, p(media, "maps"), "1000-2000 r-xp 0 00:00 1 /vendor/voice.so\n", 0600)
-	ready := p(s.r, "fake-voice-ready")
+	ready := p(s.b, "run", "READY")
+	if e := os.Remove(ready); e != nil {
+		t.Fatal(e)
+	}
 	stock := p(s.r, "fake-stock")
 	stopAction := fmt.Sprintf("touch '%s'", stock)
 	if failStop {
 		stopAction = "exit 71"
 	}
-	voice := fmt.Sprintf("#!/bin/sh\ncase $1 in\nstop) rm -f '%s'; %s;;\nstatus) [ -f '%s' ];;\nesac\n", ready, stopAction, ready)
+	voice := fmt.Sprintf("#!/bin/sh\ncase $1 in\nstop) rm -f '%s'; %s;;\n*) exit 64;;\nesac\n", ready, stopAction)
 	s.stockProbe = func() bool { return exists(stock) }
 	s.qPath = p(s.r, "fake-q")
 	if !failQ {
-		put(t, s.qPath, fmt.Sprintf("#!/bin/sh\n[ \"$1\" = restart ] && touch '%s'; exit 1\n", stock), 0700)
+		put(t, s.qPath, fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = restart ]; then touch '%s'; printf '%%s' '%s' > '%s'; fi\nexit 1\n", stock, voiceStat(20, "quasar_launcher", 2020), p(s.proc, "20/stat")), 0700)
 	}
 	put(t, p(s.b, "stack.sh"), voice, 0700)
 	put(t, s.hook, fmt.Sprintf("#!/bin/sh\n[ \"$1\" = start ] && touch '%s'\n", ready), 0500)
@@ -465,7 +462,7 @@ func TestOrphanLeaderGoneGroupStopsBeforeCleanup(t *testing.T) {
 
 func TestCaptureDisabledIsFatalEvenWithoutPublishedGeneration(t *testing.T) {
 	var a, b stats
-	b[4] = 1
+	b[4], b[50] = 1, 1
 	a[36] = 1
 	if generation(a, b) == nil {
 		t.Fatal("accepted permanent capture-off state")

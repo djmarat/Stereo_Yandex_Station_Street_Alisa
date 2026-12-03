@@ -25,19 +25,17 @@ func TestShutdownKeepsEnabledForNextBoot(t *testing.T) {
 	}
 }
 
-func TestRetryableGenerationIsNotAnIntegrityFailure(t *testing.T) {
+func TestGenerationSessionAndContinuityFaultsAreTerminal(t *testing.T) {
 	var a, b stats
-	b[4], a[34] = 1, 2
-	if !errors.Is(generation(a, b), errRetry) {
-		t.Fatal("new generation not classified as requiring a new attempt")
-	}
+	b[4], b[50] = 2, 1
+	a[34] = 2
 	b[8] = 1
-	if errors.Is(generation(a, b), errRetry) {
-		t.Fatal("foreign session is not retryable")
+	if err := generation(a, b); err == nil || err.Error() != "generation-or-session" || errors.Is(err, errRetry) {
+		t.Fatalf("wrong session not terminal: %v", err)
 	}
 	b[8], a[36] = 0, 1
-	if errors.Is(generation(a, b), errRetry) {
-		t.Fatal("permanent capture disable is not retryable")
+	if err := generation(a, b); err == nil || err.Error() != "capture-disabled" || errors.Is(err, errRetry) {
+		t.Fatalf("continuity loss not terminal: %v", err)
 	}
 }
 

@@ -38,7 +38,7 @@ First Station Street: BlueALSA → media process
 
 A2DP is the Bluetooth profile used for stereo music. Snapcast distributes audio to players on a shared timeline. ALSA is the Linux audio subsystem; its route configuration selects the channel for each speaker.
 
-Both speakers play through Snapclient. A private route silences the media process's original playback in the tested configuration to avoid an additional audible copy. The global ALSA configuration is not replaced.
+Both speakers play Bluetooth stereo through Snapclient. The tee suppresses only the local copy of verified A2DP capture buffers, while the ordinary ALSA playback routes pass through. The global ALSA configuration is not replaced.
 
 No separate always-on computer is required for the stereo transport: Snapserver runs on the first speaker. The existing voice installation may have its own external dependencies, which this repository does not install or configure.
 
@@ -48,7 +48,8 @@ No separate always-on computer is required for the stereo transport: Snapserver 
 - Local PCM bridge with format, stream-generation and block-age checks. PCM means uncompressed digital audio samples.
 - Bounded TCP write retries, including temporary backpressure while filling short gaps with silence; no unlimited audio queue.
 - Separate left/right ALSA routes and playback processes.
-- Lifecycle controller, process identity checks, network access restrictions and restoration of the original voice stack on shutdown.
+- Lifecycle controller with local Voice readiness checks, process identity checks, bounded recovery and rollback. A valid same-session Bluetooth generation change can reopen the bridge TCP connection without restarting Voice.
+- Optional [readiness watcher](bt-ready/README.md) and [Bluetooth microphone policy](bt-mic/README.md). The microphone package ships disabled when built: it mutes on connection, and **can override a manual mute** on startup without a source or on the last disconnect. It controls logical mute; it does not record microphone audio.
 - Per-channel software gain adjustment independent of manual volume controls.
 - macOS measurement tool that plays through the actual Bluetooth stereo path and measures with the built-in microphone. Microphone audio remains in memory; reports contain numeric results rather than audio recordings.
 
@@ -92,6 +93,7 @@ The applied configuration was checked, but **no independent post-correction acou
 | `pcm-tee/` | Audio capture module, numeric diagnostics, synthetic tests |
 | `pcm-bridge/` | Local audio bridge and transport regression tests |
 | `permanent/` | Lifecycle controller and tests; device configuration and build hashes are required |
+| `bt-mic/`, `bt-ready/` | Optional microphone and readiness watchers with offline tests |
 | `calibration/` | Level estimation, measurement quality checks and Mac Bluetooth measurement tool |
 | `snapcast/` | Channel-routing configuration and external dependency notes |
 | `scripts/` | Offline test runner and helper build scripts |
@@ -103,7 +105,7 @@ With a C compiler, Go and a Python environment containing the calibration depend
 PYTHON=python3 sh scripts/test_offline.sh
 ```
 
-The sanitized export passed the offline test runner before publication. Hardware modes were not exercised as part of export testing. Component setup and build instructions are currently in Russian; follow them before attempting device installation. **Do not run hardware scripts with example settings.**
+The sanitized export passed the offline test runner before publication. Export tests do not establish microphone switching on a device, cold boot, audible playback or connection-to-audio latency. Component setup and build instructions are currently in Russian; follow them before attempting device installation. **Do not run hardware scripts with example settings.**
 
 ## Setup, privacy and security
 

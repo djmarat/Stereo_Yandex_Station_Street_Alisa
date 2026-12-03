@@ -38,6 +38,7 @@ type service struct {
 	qPath                                            string
 	launcherPath                                     string
 	stockProbe                                       func() bool
+	voiceFixture                                     *voiceProbe // only set by offline fixtures
 	filter                                           func(...string) (string, error)
 	signalGroup                                      func(int, syscall.Signal) error
 	mount, detachMount                               func(string, string) error
@@ -295,7 +296,7 @@ func withEnv(cmd *exec.Cmd, env []string) *exec.Cmd {
 	return cmd
 }
 func (s *service) voiceReady() bool {
-	return !exists(p(s.b, "DISABLED")) && command(6*time.Second, nil, p(s.b, "stack.sh"), "status") == nil
+	return s.voiceStatus() == "ready"
 }
 
 var errDeadline = errors.New("deadline")
@@ -393,6 +394,11 @@ func startup(role string, s steps) error {
 }
 
 func (s *service) runCLI(op string) error {
+	if op == "voice-status-native" {
+		verdict := s.voiceStatus()
+		fmt.Println(verdict)
+		return require(verdict == "ready", "voice-not-ready")
+	}
 	if op == "boot-start" && s.intent() != "ENABLED" {
 		return nil
 	}
@@ -465,7 +471,7 @@ func (s *service) runCLI(op string) error {
 	case "status":
 		phase := text(p(s.r, "phase"))
 		switch phase {
-		case "waiting", "source-linked", "renderer-linked", "restoring", "restored", "failed", "restore-failed", "restore-failed-intent-error", "failed-intent-error":
+		case "waiting", "source-linked", "renderer-linked", "restoring", "restored", "failed", "restore-failed", "restore-failed-intent-error", "failed-intent-error", "recovery-exhausted":
 		default:
 			phase = "idle"
 		}
@@ -484,11 +490,11 @@ func (s *service) runCLI(op string) error {
 		}
 		stage := text(p(s.r, "stage"))
 		switch stage {
-		case "voice", "prepare", "server", "bridge", "peer", "takeover", "changed-voice", "client", "ready", "monitor", "generation-or-session", "bad-capture-rate", "source-health", "voice-not-ready", "link-loss", "health", "stats-not-ready", "capture-disabled", "new-generation", "peer-wait", "acl-health":
+		case "voice", "prepare", "server", "bridge", "peer", "takeover", "changed-voice", "client", "ready", "monitor", "client-reconnecting", "generation-or-session", "bad-capture-rate", "source-health", "voice-not-ready", "link-loss", "health", "stats-not-ready", "capture-disabled", "peer-wait", "acl-health":
 		default:
-			stage = "none"
+			stage = failureLabel(stage)
 		}
-		fmt.Printf("role=%s intent=%s phase=%s stage=%s boot=%s watchdog=%d watchdog_tick=%d controller=%d controller_tick=%d transaction=%t\n", s.role, s.intent(), phase, stage, s.boot, g.PID, g.Tick, w.PID, w.Tick, s.hasTxn())
+		fmt.Printf("role=%s intent=%s phase=%s stage=%s boot=%s watchdog=%d watchdog_tick=%d controller=%d controller_tick=%d transaction=%t failure=%s\n", s.role, s.intent(), phase, stage, s.boot, g.PID, g.Tick, w.PID, w.Tick, s.hasTxn(), failureLabel(text(p(s.r, "failure"))))
 		if linked(phase) && s.intent() == "ENABLED" {
 			return nil
 		}
@@ -514,9 +520,9 @@ func stopGroup(pid int, grace time.Duration) {
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }
 func supervise(c *exec.Cmd, interval, grace time.Duration, check func() bool) (error, bool) {
-	return superviseRegistered(c, interval, grace, check, nil)
+	return superviseRegistered(c, interval, grace, check, nil, nil)
 }
-func superviseRegistered(c *exec.Cmd, interval, grace time.Duration, check func() bool, register func(int) error) (error, bool) {
+func superviseRegistered(c *exec.Cmd, interval, grace time.Duration, check func() bool, register func(int) error, stopRegistered func() error) (error, bool) {
 	// The read end indicates controller exit even after SIGKILL. The unreaped
 	// controller remains a PID/PGID anchor until after both group signals.
 	r, w, e := os.Pipe()
@@ -566,13 +572,24 @@ wait:
 			}
 		}
 	}
-	stopGroup(c.Process.Pid, grace)
+	var stopErr error
+	if register == nil {
+		stopGroup(c.Process.Pid, grace)
+	} else if regErr == nil {
+		// The committed group must pass the same identity checks as crash
+		// recovery before either TERM or KILL. An uncommitted child closed
+		// the gate without starting any workers and exits on its own.
+		stopErr = stopRegistered()
+	}
 	waited := make(chan error, 1)
 	go func() { waited <- c.Wait() }()
 	select {
 	case e = <-waited:
 		if regErr != nil {
 			return regErr, true
+		}
+		if stopErr != nil {
+			return stopErr, true
 		}
 		return e, true
 	case <-time.After(5 * time.Second):
@@ -661,6 +678,7 @@ func (s *service) watchFor(recoverOnly bool, expected ident) error {
 		return e
 	}
 	// The rescue stays in this session (outside the controller PGID) across retries.
+	sourceRetries := 0
 	for attempt := 0; keepRunning(); attempt++ {
 		if e = s.phase("waiting"); e != nil {
 			return e
@@ -689,9 +707,9 @@ func (s *service) watchFor(recoverOnly bool, expected ident) error {
 				return errors.New("child-group-registration")
 			}
 			return s.saveID("controller", g.id)
-		})
+		}, s.stopOwnedGroup)
 		if !reaped {
-			_ = s.phase("restore-failed")
+			_ = s.latchPhase("restore-failed")
 			return errors.New("process-group-stuck")
 		}
 		retry := retryableExit(e)
@@ -705,18 +723,16 @@ func (s *service) watchFor(recoverOnly bool, expected ident) error {
 		if !keepRunning() {
 			break
 		}
+		if exhaustedExit(e) {
+			_ = s.phase("recovery-exhausted")
+			break
+		}
 		if !retry {
 			_ = s.latchPhase("failed")
 			_ = s.clearWatchIDs()
 			return errors.New("controller-failed")
 		}
-		if e = s.phase("waiting"); e != nil {
-			return e
-		}
-		_ = atomic(p(s.r, "stage"), []byte("peer-wait"), false)
-		// At most six full attempts per activation. After that preserve ENABLED for
-		// the next boot or an explicit start, and leave original Voice alone.
-		if attempt >= 5 {
+		if !s.prepareRetry(attempt, &sourceRetries) {
 			break
 		}
 		for n := 0; n < retrySeconds(attempt) && keepRunning(); n++ {
@@ -725,11 +741,37 @@ func (s *service) watchFor(recoverOnly bool, expected ident) error {
 	}
 	return s.clearWatchIDs()
 }
-func retrySeconds(attempt int) int { return min(120, 15<<min(3, attempt)) }
-func retryableExit(e error) bool {
-	var x *exec.ExitError
-	return errors.As(e, &x) && x.ExitCode() == 75
+
+// A source disappearance can use the existing retryable exit channel, but
+// never consumes more than three retries per activation (and still subject
+// to the pre-existing total of six full attempts).
+func (s *service) prepareRetry(attempt int, sourceRetries *int) bool {
+	if s.intent() != "ENABLED" || s.shuttingDown() {
+		return false
+	}
+	source := sourceDisappearance(text(p(s.r, "stage")))
+	if attempt >= 5 || (source && *sourceRetries >= 3) {
+		_ = s.phase("recovery-exhausted")
+		return false
+	}
+	if s.phase("waiting") != nil {
+		return false
+	}
+	if source {
+		(*sourceRetries)++
+	} else {
+		_ = atomic(p(s.r, "stage"), []byte("peer-wait"), false)
+	}
+	return true
 }
+
+func retrySeconds(attempt int) int { return min(120, 15<<min(3, attempt)) }
+func controllerExit(e error, code int) bool {
+	var x *exec.ExitError
+	return errors.As(e, &x) && x.ExitCode() == code
+}
+func retryableExit(e error) bool { return controllerExit(e, 75) }
+func exhaustedExit(e error) bool { return controllerExit(e, 76) }
 func (s *service) dirty() bool {
 	return s.hasTxn() || exists(p(s.r, "acl")) || exists(p(s.r, "controller.id")) || s.owns(s.stage) || s.owns(s.tee)
 }
@@ -777,7 +819,7 @@ func main() {
 		os.Exit(1)
 	}
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: stereoctl enable|start|status|stop|disable")
+		fmt.Fprintln(os.Stderr, "usage: stereoctl enable|start|status|stop|disable|voice-status-native")
 		os.Exit(64)
 	}
 	s := actual()
@@ -806,12 +848,17 @@ func main() {
 	}
 	if e != nil { // Never expose paths, commands, process output, or the session nonce.
 		switch op {
-		case "status", "_watch", "_recover", "_controller", "_server", "_rescue":
+		case "status", "voice-status-native", "_watch", "_recover", "_controller", "_server", "_rescue":
 		default:
 			fmt.Fprintln(os.Stderr, "stereoctl:", e)
 		}
-		if op == "_controller" && errors.Is(e, errRetry) {
-			os.Exit(75)
+		if op == "_controller" {
+			if errors.Is(e, errRetry) {
+				os.Exit(75)
+			}
+			if errors.Is(e, errRecoveryExhausted) {
+				os.Exit(76)
+			}
 		}
 		os.Exit(1)
 	}

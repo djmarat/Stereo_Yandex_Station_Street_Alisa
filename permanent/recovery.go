@@ -111,13 +111,30 @@ func (s *service) groupPending(leader, guard ident) (bool, error) {
 		if item.id.PID <= 1 {
 			continue
 		}
-		if i >= 2 && s.alive(item.id) {
+		if i >= 2 {
 			g, e := s.groupInfo(item.id.PID)
 			if e != nil && !os.IsNotExist(e) {
 				return false, e
 			}
-			if e == nil && g.id == item.id && !g.dead && (g.session != guard.PID || g.group != leader.PID) {
-				return false, errors.New("worker-escaped-group")
+			if e == nil && !g.dead {
+				inGroup := g.session == guard.PID && g.group == leader.PID
+				if g.id == item.id {
+					if !inGroup {
+						return false, errors.New("worker-escaped-group")
+					}
+					// During startup these two exact executables legitimately exec in
+					// place. An arbitrary executable at the same PID is not an anchor
+					// or a safe target for a controller group signal.
+					if !s.validExe(item.id, item.path) &&
+						!(i == 2 && s.validExe(item.id, ctl)) &&
+						!(i == 4 && s.validExe(item.id, p(s.d, "run-client"))) {
+						if gone, ge := s.processGone(item.id); ge != nil || !gone {
+							return false, errors.New("worker-executable-identity")
+						}
+					}
+				} else if inGroup {
+					return false, errors.New("worker-pid-reused")
+				}
 			}
 		}
 		if !s.validExe(item.id, item.path) {
